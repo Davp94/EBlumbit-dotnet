@@ -1,4 +1,5 @@
 using System.Text;
+using Npgsql;
 using EBlumbit.Authorization;
 using EBlumbit.Data;
 using EBlumbit.exceptions;
@@ -20,10 +21,10 @@ var builder = WebApplication.CreateBuilder(args);
 
 // Add services to the container.
 
+var connectionString = ResolveConnectionString(builder.Configuration);
+
 builder.Services.AddDbContext<AppDbContext>(options => 
-    options.UseNpgsql(
-        builder.Configuration.GetConnectionString("DefaultConnection")
-    )
+    options.UseNpgsql(connectionString)
 );
 
 //Serilog
@@ -172,7 +173,9 @@ builder.Services.Configure<ApiBehaviorOptions>(options =>
 builder.Services.AddExceptionHandler<GlobalExceptionHandler>();
 builder.Services.AddProblemDetails();
 
-var allowedOrigins = builder.Configuration.GetSection("Cors:AllowedOrigins").Get<string[]>() ?? [];
+var allowedOrigins = (builder.Configuration.GetSection("Cors:AllowedOrigins").Get<string[]>() ?? [])
+    .Where(origin => !string.IsNullOrWhiteSpace(origin))
+    .ToArray();
 builder.Services.AddCors(options =>
 {
     options.AddPolicy("Frontend", policy =>
@@ -193,6 +196,12 @@ builder.Services.AddOpenApi();
 
 var app = builder.Build();
 
+// Apply pending EF Core migrations before seeding. On a fresh database (for example a
+// new Render Postgres instance) the seeders fail if the schema does not exist yet.
+// The retry loop tolerates a database that is still starting up.
+var startupLogger = app.Services.GetRequiredService<ILoggerFactory>().CreateLogger("Startup");
+await ApplyMigrationsAsync(app.Services, startupLogger);
+
 using (var scope = app.Services.CreateScope())
 {
     var dataSeeder = scope.ServiceProvider.GetRequiredService<DataSeeder>();
@@ -206,6 +215,21 @@ if (app.Environment.IsDevelopment())
 }
 
 app.UseExceptionHandler();
+
+// Liveness/readiness probe used by hosting platforms (Render health checks).
+app.MapGet("/health", async (AppDbContext db) =>
+{
+    try
+    {
+        return await db.Database.CanConnectAsync()
+            ? Results.Ok(new { status = "healthy" })
+            : Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
+    }
+    catch
+    {
+        return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
+    }
+});
 
 app.UseSwagger();
 
@@ -230,4 +254,70 @@ static string ToCamelCase(string value)
         return value;
     }
     return char.ToLowerInvariant(value[0]) + value[1..];
+}
+
+// Reads the configured connection string, falling back to DATABASE_URL (a common
+// convention on hosting platforms such as Render) and normalizing postgres:// URIs
+// into the keyword=value format Npgsql expects.
+static string ResolveConnectionString(IConfiguration configuration)
+{
+    // DATABASE_URL takes precedence when present; otherwise use the merged
+    // configuration value (appsettings.json, then ConnectionStrings__* env vars).
+    var connectionString = Environment.GetEnvironmentVariable("DATABASE_URL");
+    if (string.IsNullOrWhiteSpace(connectionString))
+    {
+        connectionString = configuration.GetConnectionString("DefaultConnection");
+    }
+    if (string.IsNullOrWhiteSpace(connectionString))
+    {
+        throw new InvalidOperationException(
+            "No database connection configured. Set ConnectionStrings__DefaultConnection or DATABASE_URL.");
+    }
+    return NormalizePostgresConnectionString(connectionString);
+}
+
+static string NormalizePostgresConnectionString(string connectionString)
+{
+    if (!connectionString.StartsWith("postgres://", StringComparison.OrdinalIgnoreCase)
+        && !connectionString.StartsWith("postgresql://", StringComparison.OrdinalIgnoreCase))
+    {
+        return connectionString;
+    }
+
+    var uri = new Uri(connectionString);
+    var credentials = uri.UserInfo.Split(':', 2);
+    var builder = new NpgsqlConnectionStringBuilder
+    {
+        Host = uri.Host,
+        Port = uri.Port > 0 ? uri.Port : 5432,
+        Database = Uri.UnescapeDataString(uri.AbsolutePath.TrimStart('/')),
+        Username = Uri.UnescapeDataString(credentials[0]),
+        Password = credentials.Length > 1 ? Uri.UnescapeDataString(credentials[1]) : string.Empty,
+        // Render's internal Postgres endpoint uses self-signed certificates.
+        TrustServerCertificate = true
+    };
+    return builder.ConnectionString;
+}
+
+static async Task ApplyMigrationsAsync(IServiceProvider services, Microsoft.Extensions.Logging.ILogger logger)
+{
+    const int maxAttempts = 10;
+    for (var attempt = 1; attempt <= maxAttempts; attempt++)
+    {
+        try
+        {
+            using var scope = services.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+            await db.Database.MigrateAsync();
+            logger.LogInformation("Database migrations applied successfully.");
+            return;
+        }
+        catch (Exception ex) when (attempt < maxAttempts)
+        {
+            logger.LogWarning(ex,
+                "Database migration attempt {Attempt}/{MaxAttempts} failed. Retrying in 5 seconds...",
+                attempt, maxAttempts);
+            await Task.Delay(TimeSpan.FromSeconds(5));
+        }
+    }
 }

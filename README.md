@@ -74,9 +74,8 @@ Variables relevantes:
 | `Storage__FileDirectory` | Carpeta donde se guardan archivos subidos (`Files` por defecto en Docker) |
 | `Cors__AllowedOrigins__0`, `...__1`, ... | Orígenes permitidos para el frontend |
 
-> `appsettings.json` incluye una ruta absoluta de `Storage:FileDirectory`
-> pensada para una máquina concreta. En desarrollo usa `"Files"` (relativa al
-> directorio del proyecto) o una ruta propia.
+> `Storage:FileDirectory` es `"Files"` por defecto (relativa al directorio de
+> contenido). En Docker se sobrescribe con `/app/files`.
 
 ---
 
@@ -133,9 +132,9 @@ dotnet restore
 dotnet ef database update
 ```
 
-`dotnet ef database update` crea el esquema. **No se ejecuta automáticamente**:
-sin este paso la app falla al arrancar porque los *seeders* intentan escribir
-en tablas que aún no existen.
+`dotnet ef database update` crea el esquema. La aplicación también aplica las
+migraciones pendientes automáticamente al arrancar (con reintentos), de modo
+que los *seeders* siempre encuentren las tablas creadas.
 
 ### 4. Ejecutar
 
@@ -219,7 +218,7 @@ Notas para producción:
 - Los logs se escriben en `logs/app.log` (relativo al directorio de contenido)
   y también a consola (Serilog).
 - La carpeta de `Storage:FileDirectory` debe existir o ser escribible.
-- Las migraciones se aplican manualmente; no las ejecuta el arranque.
+- Las migraciones se aplican automáticamente al arrancar (con reintentos).
 
 ---
 
@@ -231,14 +230,16 @@ con PostgreSQL 16, la API y un servicio opcional para migraciones.
 ### Arranque recomendado
 
 ```bash
-# 1. Levantar primero la base de datos
-docker compose up -d db
-
-# 2. Aplicar migraciones (servicio "migrate", perfil tools)
-docker compose --profile tools run --rm migrate
-
-# 3. Construir y levantar la API
+# Construir y levantar la API y la base de datos
 docker compose up -d --build
+```
+
+La API aplica las migraciones pendientes al arrancar, así que el servicio
+`migrate` (perfil `tools`) es opcional y solo queda para aplicarlas de forma
+explícita:
+
+```bash
+docker compose --profile tools run --rm migrate
 ```
 
 La API queda en <http://localhost:5071/swagger>.
@@ -300,6 +301,31 @@ docker run -d --name eblumbit-api --network eblumbit-net \
   -v eblumbit-files:/app/files \
   eblumbit-api
 ```
+
+---
+
+## Despliegue en Render
+
+El repositorio incluye `render.yaml`, un *Blueprint* que crea el servicio web
+Docker y una base PostgreSQL administrada.
+
+1. En Render: **New → Blueprint** y selecciona este repositorio.
+2. Render crea `eblumbit-db` y `eblumbit-api`, genera `Jwt__Key` e inyecta
+   `ConnectionStrings__DefaultConnection` (URL interna de Postgres).
+3. Completa `Cors__AllowedOrigins__0` con el origen de tu frontend.
+4. Despliega. El health check usa `GET /health`.
+
+Detalles que ya resuelve el proyecto para Render:
+
+- El contenedor escucha en `$PORT` (Render inyecta `PORT`; por defecto `10000`).
+- Las migraciones se aplican al arrancar, por lo que una base vacía funciona.
+- La cadena `postgresql://...` que entrega Render se convierte al formato de
+  Npgsql automáticamente. También se acepta `DATABASE_URL`.
+- `Storage__FileDirectory=/app/files` ya está configurado en el Blueprint.
+
+> En el plan gratuito el disco de la web y la base de datos son efímeros (la
+> base gratuita caduca a los 30 días). Para conservar archivos subidos, añade
+> un disco persistente y apunta `Storage__FileDirectory` a su punto de montaje.
 
 ---
 
